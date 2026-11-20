@@ -27,6 +27,21 @@
 # sleep hook now cancels stale timers at suspend entry and reschedules
 # idempotently; this script additionally waits out the post-hook recovery
 # before judging (defense in depth for chained suspends and manual runs).
+#
+# 2026-11-19 5G lesson: on this network both 5 GHz BSSes are DFS channels
+# (52/144). On the freshly re-probed card the firmware cannot complete
+# joins there (ASSOC-REJECT status 16, zero BSSID - same signature as the
+# wedged chip of 9b, on a healthy chip) and misses DFS BSSes in most
+# scans, so NM's autoconnect lands on 2.4 GHz and nothing retries 5G
+# until a reboot. Two restore mechanisms were tested live and are NOT
+# safe/effective on warm-reloaded firmware: `nmcli ... band a` reconnect
+# (wifi-recover's built-in switch - fails and settles back on 2.4) and
+# `wpa_cli roam` (DROPPED THE LINK HARD on 2026-11-19 20:01, needed a
+# rebind to recover - a remote-agent session dies with it). The watchdog
+# therefore only LOGS the band state (5g-check lines); the real fix is
+# the firmware country data: CLM/txcap blobs extracted from macOS 12
+# (linux-firmware ships none for the 43602), optionally paired with the
+# NVRAM ccode=US. Re-test with a single rebind when those land.
 set -u
 TAG=macbook-sleep
 STATE=/run/macbook-sleep
@@ -49,6 +64,48 @@ force_ps_off() {
   for i in $(ifaces); do
     iw dev "$i" set power_save off 2>/dev/null
   done
+}
+
+link_freq() { iw dev "$1" link 2>/dev/null | awk -F'[ .]' '/freq:/{print $2}'; }
+link_ssid() { iw dev "$1" link 2>/dev/null | awk '/SSID:/{print $2}'; }
+
+# Best-signal same-SSID 5 GHz BSS from one scan (SSID must not contain
+# spaces for this awk - ncc1701 etc. are fine). Warm-reloaded firmware
+# misses DFS channels in a large fraction of scans (2026-11-19: 2 of 3
+# scans saw zero 5 GHz BSSes while a cold-boot firmware sees them every
+# time) - callers must retry, not trust one round.
+best_5g_bss() {
+  iw dev "$1" scan 2>/dev/null | awk -v ssid="$2" '
+    /^BSS /{bss=substr($2,1,17); f=0; sig=-999}
+    /^\tfreq:/{split($0,a,"[ .]"); f=a[2]}
+    /^\tsignal:/{sig=$2+0}
+    /^\tSSID:/{if ($2==ssid && f>=5000) print sig, bss}
+  ' | sort -rn | head -1 | awk '{print $2}'
+}
+
+# Passive band report: log whether the post-resume association landed on
+# 5 GHz, got stranded on 2.4 while 5 GHz BSSes are (or are not) scannable.
+# Read-only - NEVER roams/reconnects from here (see the 2026-11-19 lesson
+# in the header).
+prefer_5g() {
+  local i=$1 f ssid bss
+  f=$(link_freq "$i"); ssid=$(link_ssid "$i")
+  [[ -z $f || -z $ssid ]] && return 0
+  if [[ $f -ge 5000 ]]; then
+    log "5g-check: on ${f} MHz - all good"
+    return 0
+  fi
+  bss=""
+  for _ in $(seq 1 3); do
+    bss=$(best_5g_bss "$i" "$ssid")
+    [[ -n $bss ]] && break
+    sleep 2
+  done
+  if [[ -n $bss ]]; then
+    log "5g-check: stranded on ${f} MHz; '$ssid' has 5G at $bss - roam disabled (drops link on warm fw); fix needs CLM/regdom"
+  else
+    log "5g-check: stranded on ${f} MHz; no 5G BSS scannable in 3 scans"
+  fi
 }
 
 if wifi_soft_blocked; then
@@ -86,7 +143,11 @@ fi
 force_ps_off
 
 for i in $(ifaces); do
-  assoc "$i" && { log "connected on $i (power_save off enforced)"; exit 0; }
+  if assoc "$i"; then
+    prefer_5g "$i"
+    log "connected on $i (power_save off enforced)"
+    exit 0
+  fi
 done
 
 if [[ -z $(ifaces) ]]; then

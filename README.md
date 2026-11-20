@@ -79,6 +79,35 @@ standby. Based on the proven recipe from github.com/rcarmo/fedora-silverblue-mac
     `wifi-recover` waits up to 25 s for association after every level and
     prefers a driver rebind over the root-port power cycle while the card
     is on the bus.
+11. **5 GHz never survives deep S3 — every resume lands on 2.4 GHz
+    (2026-11-19)** — the warm-reloaded firmware cannot join DFS channels.
+    Every S3 PCI-removes/rescans the card, so every resume re-probes *warm*:
+    regdom `country 99`, no CLM/txcap blob (`brcmf_c_process_clm_blob: no
+    clm_blob available` at every probe — linux-firmware ships none for
+    43602). That firmware (a) rejects the 5 GHz associations
+    (`CTRL-EVENT-ASSOC-REJECT ... status_code=16` — same signature as 9b's
+    wedged chip, but the chip is healthy) and (b) misses the DFS BSSes in
+    ~2 of 3 scans. The supplicant falls back to 2.4 GHz; the Country IE
+    sets US only after that association and wpa_supplicant never roams
+    bands. Cold boot joins ch 144 directly — only warm reloads break.
+    Deeper sleeps → longer reject storms (2-day S3 → ~2 min of status-16s);
+    a driver rebind reproduces the whole signature without suspending. This
+    AP is a mesh with both 5G BSSes on DFS channels (ch 144 @ 5720,
+    ch 52 @ 5260); no AP changes allowed. Tested and rejected: NVRAM
+    `ccode=US` (regrev 245) — no effect alone, phy stays `country 99`
+    (kept: pairs with CLM); `nmcli ... band a` re-connect — fails
+    gracefully, settles on 2.4; `wpa_cli roam <5G-BSSID>` — **drops the
+    link entirely on warm firmware** (2026-11-19 20:01 outage — never
+    automate roaming). The watchdog's 5G handling is therefore log-only
+    ("5g-check:" journal lines: on-5G / stranded-with-5G-visible /
+    stranded-no-5G-scannable). Fix path (pending): extract CLM/txcap blobs
+    from the on-disk macOS 12 (`C-43602*` `.clm_blob`/`.txcap_blob` under
+    IO80211Family-adjacent bundles) →
+    `firmware/brcmfmac43602-pcie.clm_blob`/`.txcap_blob` →
+    `/lib/firmware/brcm/` → one `wifi-recover -y` rebind; verify the clm
+    warning is gone, `iw reg get` shows US, and the first post-resume
+    CONNECTED is 5 GHz. If DFS joins still fail after that, the next
+    differential is Apple's newer firmware binary from macOS.
 
 ## Install
 
@@ -104,13 +133,13 @@ the requested seconds; EARLY WAKE lines indicate a new wake source.
 | `apply-suspend-fix.sh` | — | installer: GRUB `mem_sleep_default=deep` (no pcie_port_pm), sleep.conf, hooks, udev rules, DKMS rebuild |
 | `hooks/macbook-sleep-hook` | /usr/local/sbin | pre: force deep, NVMe guard, wifi PCI remove (rebind alone wedges the chip), CS8409 codec idle (profile off + autosuspend 0), TBT removal, XHC1/ARPT/SPIT/LID0(if lid open) wake masks, SOCW(0). post: SOCW(1), TBT rescan, wifi rescan + bind + power_save off, wake restores, codec profile restore, touchbar mode re-send (idle_timeout -2 → saved) |
 | `hooks/macbook-thunderbolt-remove-rescan` | /usr/local/sbin | TBT upstream-port removal before sleep + rescan/retries after (journal tag: thunderbolt-remove-rescan) |
-| `hooks/macbook-wifi-watchdog` | /usr/local/sbin | +45 s after every resume: enforce 802.11 power_save off (NM re-enables it on the re-probed device), rebind brcmfmac if nothing associated, then wifi-recover ladder; waits out the post-hook recovery before judging (journal tag: macbook-sleep "watchdog:") |
+| `hooks/macbook-wifi-watchdog` | /usr/local/sbin | +45 s after every resume: enforce 802.11 power_save off (NM re-enables it on the re-probed device), rebind brcmfmac if nothing associated, then wifi-recover ladder; waits out the post-hook recovery before judging; 5 GHz check is LOG-ONLY ("5g-check:" lines: post-resume band, 5G BSS visibility when stranded) — active roaming removed after `wpa_cli roam` dropped the link on warm firmware (journal tag: macbook-sleep "watchdog:") |
 | `systemd/90-mbp132-deep.conf` | /etc/systemd/sleep.conf.d | SuspendState=mem, MemorySleepMode=deep |
 | `systemd/50-mbp132-s3.conf` | systemd-suspend.service.d | ExecStartPre/ExecStopPost = the hook |
 | `systemd/61-mbp132-nvme-d3cold.rules` | /etc/udev/rules.d | NVMe d3cold_allowed=0 |
 | `systemd/99-mbp132-usbc-runtime.rules` + `systemd/macbook-usbc-runtime.service` | udev/systemd | keep Alpine Ridge USB3 root hubs runtime-awake (USB-C hotplug detection) |
 | `hooks/macbook-pcie-aspm-l1` + `systemd/macbook-pcie-aspm-l1.service` | /usr/local/sbin + systemd | enable PCIe ASPM L1 (LnkCtl bit 1) on validated links at boot, re-applied after every resume by the sleep hook: Apple firmware ships ASPM disabled and never grants Linux _OSC control (policy write = EPERM) even though both link ends advertise L1 (macOS enables it). Measured −2.2 W awake on battery (journal tag: macbook-aspm) |
-| `wifi-recover` | /usr/local/sbin | Wi-Fi recovery ladder: brcmfmac rebind → PCI remove/rescan → ARPT root-port D3cold cycle, with up to 25 s association wait per level (NM needs 5-15+ s on a freshly probed device) and a rebind preferred over power cycling while the card is on the bus; manual `sudo wifi-recover [-y]`, also driven automatically by the watchdog |
+| `wifi-recover` | /usr/local/sbin | Wi-Fi recovery ladder: brcmfmac rebind → PCI remove/rescan → ARPT root-port D3cold cycle, with up to 25 s association wait per level (NM needs 5-15+ s on a freshly probed device; the wait re-pushes `iw reg set US` every poll — warm-reloaded firmware comes up with no country, see issue 11) and a rebind preferred over power cycling while the card is on the bus; if recovered onto 2.4 GHz with a 5G BSS ≥30 signal it retries `nmcli ... band a` once (fails gracefully on warm firmware); manual `sudo wifi-recover [-y]`, also driven automatically by the watchdog |
 | `test/mbp132-auto-test.sh` | — | unattended S3 test: RTC self-wake, wake-source capture, GPE deltas, T1/TBT/wifi verdicts → `logs/latest` |
 | apple-ib-drv (external, `MBP_T1_DRVDIR`) | DKMS apple-ib-drv/0.1 | apple-ibridge + apple-touchbar + macbook_t1_socw |
 | `cs8409-resume-fix/` | /usr/src/snd_hda_macbookpro-0.1 (patch_cirrus/) | CS8409 audio resume fix: re-runs Apple boot setup after S3 (port of Fedora patch 0002; param `resume_reinit`) |
@@ -120,7 +149,7 @@ the requested seconds; EARLY WAKE lines indicate a new wake source.
 | `apple-ib-t1-idle-off.patch` | /usr/src/apple-ib-drv-0.1 (apple-touchbar.c) | T1 driver fix: idle timeout now blanks the strip via MODE_SET (display ops are a no-op on T1, so the stock idle logic never actually turned it off); input restores the fn mode |
 | `systemd/tlp-30-wifi.conf` | /etc/tlp.d/30-wifi.conf | TLP: disable 802.11 power save (BCM43602 PSM watchdog firmware hang); boot-time only — the NM conf below covers the resume re-probe |
 | `systemd/networkmanager-wifi-powersave.conf` | /etc/NetworkManager/conf.d/macbook-wifi-powersave.conf | NetworkManager: wifi.powersave=1 — NM re-applies its setting at every wifi device init (i.e. every resume re-probe), after TLP already ran; without this, power save comes back on at each resume |
-| `firmware/brcmfmac43602-pcie.txt` | /lib/firmware/brcm/ | Broadcom BCM43602 NVRAM (macaddr zeroed — the driver uses the real MAC anyway) |
+| `firmware/brcmfmac43602-pcie.txt` | /lib/firmware/brcm/ | Broadcom BCM43602 NVRAM (macaddr zeroed — the driver uses the real MAC anyway); `ccode=US` regrev=245 — no effect alone, kept to pair with the CLM blob (issue 11) |
 
 ## Power / battery (2026-11-06 audit)
 

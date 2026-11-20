@@ -7,7 +7,7 @@ devid=0x43ba
 
 macaddr=00:90:4c:00:00:00
 
-ccode=00
+ccode=US
 regrev=245
 
 boardflags=0x10401001
