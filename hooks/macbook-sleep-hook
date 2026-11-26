@@ -28,11 +28,13 @@
 #       wake (its GPE 0x6F/GPD2 line asserts right after S3 entry -> 3 s
 #       "instant wake"); lid-closed suspends unchanged.
 # post: FIRST: ASOC.SOCW(1) (T1 keeps the Touch Bar dark after S3 without it);
-#       Thunderbolt rescan; rebind Wi-Fi; schedule the +45 s Wi-Fi watchdog
-#       (power_save off, rebind + wifi-recover ladder if it never
-#       associates) after unloading leftover watchdog units (transient unit
-#       name collides until systemd GC catches up); restore XHC1
-#       wake to what it was;
+#       Thunderbolt rescan; Wi-Fi rescan + rebind through macbook-wifi-fem
+#       (restores the BCM43602 FEM control-pin mode the S3 power cut
+#       cleared - without it the firmware rejects every 5 GHz join, 2026-11-23);
+#       schedule the +45 s Wi-Fi watchdog (power_save off, rebind +
+#       wifi-recover ladder if it never associates) after unloading leftover
+#       watchdog units (transient unit name collides until systemd GC
+#       catches up); restore XHC1 wake to what it was;
 #       restore codec autosuspend delay + audio card profile (audio comes
 #       back on first playback - the patched cs8409 re-runs boot setup);
 #       re-send Touch Bar mode (driver cache is stale after reset-resume):
@@ -47,6 +49,7 @@ TAG=macbook-sleep
 TB=/usr/local/sbin/macbook-thunderbolt-remove-rescan
 STATE=/run/macbook-sleep
 DRV=/sys/bus/pci/drivers/brcmfmac
+FEM=/usr/local/sbin/macbook-wifi-fem
 XHC1=/sys/bus/pci/devices/0000:00:14.0
 SOCW_P=/sys/module/macbook_t1_socw/parameters
 CODEC=/sys/bus/hdaudio/devices/hdaudioC0D0
@@ -55,6 +58,15 @@ DESKTOP_USER=${MBP_DESKTOP_USER:-$(loginctl --no-legend 2>/dev/null | awk '$4=="
 DESKTOP_UID=$(id -u "$DESKTOP_USER" 2>/dev/null || true)
 pc() { [[ -n $DESKTOP_USER ]] && runuser -u "$DESKTOP_USER" -- env XDG_RUNTIME_DIR=/run/user/$DESKTOP_UID pactl "$@" 2>/dev/null; }
 log() { logger -t "$TAG" -- "$*"; }
+# Power source + ARPT root-port runtime-PM state, logged at suspend and resume.
+# The journal has no other record of it: the kernel logs ADP1 only at boot and
+# udev's "tlp auto" runs (power_supply change - they also fire at resume) are
+# silent, so the power source behind any past resume was
+# unprovable. 2026-11-25, README item 12.
+pwr_state() {
+  local ps=/sys/class/power_supply
+  echo "ADP1 online=$(cat $ps/ADP1/online 2>/dev/null) BAT0=$(cat $ps/BAT0/status 2>/dev/null) $(cat $ps/BAT0/capacity 2>/dev/null)% ARPT-port control=$(cat /sys/bus/pci/devices/0000:00:1d.3/power/control 2>/dev/null)"
+}
 gpe_list() {
   local g s gl=""
   for g in /sys/firmware/acpi/interrupts/gpe*; do
@@ -185,6 +197,7 @@ pre)
   log "pre: acpi wake enabled: $(awk '$3 ~ /enabled/ {printf "%s(%s) ", $1, $2}' /proc/acpi/wakeup)"
   grep -q '\[deep\]' /sys/power/mem_sleep && socw 0 pre
   log "pre: GPEs wake-enabled at entry: $(gpe_list)"
+  log "pre: power: $(pwr_state)"
   log "pre: done"
   ;;
 post)
@@ -194,17 +207,25 @@ post)
   "$TB" post suspend
   if [[ -f $STATE/wifi ]]; then
     echo 1 > /sys/bus/pci/rescan 2>/dev/null
-    sleep 3
     while read -r a; do
       [[ -n $a ]] || continue
-      if [[ -e /sys/bus/pci/devices/$a/driver ]]; then
-        log "post: Wi-Fi $a re-enumerated and bound"
-      elif [[ -e /sys/bus/pci/devices/$a ]]; then
-        if echo "$a" > "$DRV/bind" 2>/dev/null; then log "post: rebound Wi-Fi $a"
-        else log "post: WARNING could not rebind Wi-Fi $a"; fi
-      else
+      if [[ ! -e /sys/bus/pci/devices/$a ]]; then
         log "post: WARNING Wi-Fi $a missing after rescan"
+        continue
       fi
+      # 2026-11-23: the S3 power cut clears ChipCommon chipcontrol bit 4 (FEM
+      # control-pin mode, set only by EFI at boot) -> the firmware rejects
+      # every 5 GHz association (status 16) and NM settles on 2.4 GHz, on
+      # every resume. A plain rebind keeps the bit; macbook-wifi-fem cycles
+      # unbind -> set bit -> bind -> regdom (README issue 12). Unconditional:
+      # sleep length does not predict whether the chip lost power.
+      if [[ -x $FEM ]]; then
+        "$FEM" rebind "$a" post-resume </dev/null   # logs "fem: ..." under our tag
+      elif echo "$a" > "$DRV/bind" 2>/dev/null; then
+        log "post: rebound Wi-Fi $a (no macbook-wifi-fem)"
+      fi
+      if [[ -e /sys/bus/pci/devices/$a/driver ]]; then log "post: Wi-Fi $a bound"
+      else log "post: WARNING Wi-Fi $a unbound after rescan"; fi
     done < "$STATE/wifi"
     rm -f "$STATE/wifi"
     # PSM (firmware power-save module) watchdog hangs on BCM43602 after warm
@@ -297,6 +318,7 @@ post)
       log "post: early wake chain survived 5 re-suspends - staying awake (power button suspend to retry)"
     fi
   fi
+  log "post: power: $(pwr_state)"
   log "post: done"
   ;;
 *) echo "usage: $0 pre|post" >&2; exit 2 ;;

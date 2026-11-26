@@ -114,6 +114,8 @@ for c in $(seq 1 "$CYCLES"); do
     echo "--- wifi ---"
     if wifi_wait; then echo "WIFI: UP after resume"; else echo "WIFI: DOWN"; fi
     nmcli -t -f DEVICE,STATE device status 2>/dev/null | head -4
+    echo "link: $(iw dev wlp2s0 link 2>/dev/null | grep -E 'freq|signal' | tr '\n' ' ')"   # 5 GHz = 5xxx (issue 12)
+    journalctl -t macbook-sleep --since "$START" --no-pager 2>/dev/null | grep 'fem:' | tail -2
     echo "post: tb_devnum=$(cat /sys/bus/usb/devices/1-3/devnum 2>/dev/null) tb_inst=$(tbinst)"
 done
 

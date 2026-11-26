@@ -13,7 +13,9 @@
 # before escalating - NetworkManager needs 5-15+ s on a freshly probed
 # device, so a chip that had come back HEALTHY got the level-3 root-port
 # power cycle 5 s later, and that double power cycle wedged the firmware
-# (assoc rejects status 16 + EAPOL timeouts; reboot was the only way out).
+# (assoc rejects status 16 + EAPOL timeouts; reboot was the only way out -
+# 2026-11-23: that D3cold cycle had cleared the FEM bit, see the last lesson;
+# nothing was wedged, the fix just did not exist yet).
 # Every level now waits for real association, and a rebind is preferred
 # over the root-port power cycle as long as the card is on the bus.
 #
@@ -30,6 +32,16 @@
 # and checks the band before calling it OK: 5 GHz is preferred when
 # visible, 2.4 GHz remains a valid fallback.
 #
+# 2026-11-23 lesson: the "stranded on 2.4 GHz" state had a hardware cause.
+# The S3 power cut - and this script's level-3 root-port D3cold cycle - is a
+# power-on reset of the BCM43602, which clears ChipCommon chipcontrol bit 4
+# (FEM control-pin mode). Apple EFI sets it at boot; neither brcmfmac nor the
+# firmware ever does, so after every such reset the firmware rejects all 5 GHz
+# associations (status 16) until the bit is set again BEFORE a firmware
+# download - a plain rebind keeps whatever the bit is. Every (re)bind here now
+# goes through macbook-wifi-fem (README issue 12); without the helper installed
+# the ladder behaves exactly as before.
+#
 # Usage: sudo wifi-recover [-y]
 #   -y  non-interactive (default asks before escalating levels 2/3)
 #
@@ -44,6 +56,19 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 log() { echo "[wifi-recover] $*"; }
+
+FEM=/usr/local/sbin/macbook-wifi-fem
+# FEM control-pin mode (chipcontrol bit 4, README issue 12) around every
+# firmware download. Both are no-ops without the helper installed.
+fem_fix() {    # $1 = pci dev, $2 = label - card must be unbound at this point
+  [[ -x $FEM ]] && "$FEM" fix "$1" "$2" </dev/null
+  return 0
+}
+fem_rebind() {  # $1 = pci dev, $2 = label - unbind -> bit 4 -> bind -> regdom; always leaves it bound
+  [[ -x $FEM ]] || return 1
+  log "cycling $1 through macbook-wifi-fem ($2)"
+  "$FEM" rebind "$1" "$2" </dev/null
+}
 
 confirm() {  # $1 = level description
   [[ $ASK -eq 0 ]] && return 0
@@ -154,6 +179,7 @@ if [[ -n $DEV ]] && [[ -e /sys/bus/pci/devices/$DEV/driver ]]; then
   log "level 1: rebinding brcmfmac on $DEV"
   echo "$DEV" > /sys/bus/pci/drivers/brcmfmac/unbind 2>/dev/null
   sleep 1
+  fem_fix "$DEV" "level 1"          # chipcontrol bit 4 while the driver is off
   echo "$DEV" > /sys/bus/pci/drivers/brcmfmac/bind 2>/dev/null
   # NetworkManager needs 5-15 s to re-associate after a rebind - poll
   # instead of one blind check at a flat 10 s
@@ -177,6 +203,7 @@ sleep 3
 DEV=$(find_card)
 if [[ -n $DEV ]]; then
   log "level 2: $DEV back after rescan - waiting up to 25 s for association"
+  fem_rebind "$DEV" "level 2"      # the rescan auto-bound with the FEM bit still clear
   wait_associated "$DEV" 25 "after rescan"
   if [[ -e /sys/bus/pci/devices/$DEV ]]; then
     # Card on the bus but not associating: possibly wedged firmware. A
@@ -185,6 +212,7 @@ if [[ -n $DEV ]]; then
     log "level 2: $DEV present but not associating - one rebind before power cycling"
     echo "$DEV" > /sys/bus/pci/drivers/brcmfmac/unbind 2>/dev/null
     sleep 1
+    fem_fix "$DEV" "level 2 rebind"
     echo "$DEV" > /sys/bus/pci/drivers/brcmfmac/bind 2>/dev/null
     wait_associated "$DEV" 25 "after rebind"
   fi
@@ -207,10 +235,11 @@ sleep 3
 DEV=$(find_card)
 if [[ -n $DEV ]]; then
   log "level 3: $DEV back after root-port power cycle - waiting up to 25 s for association"
+  fem_rebind "$DEV" "level 3"      # D3cold = power-on reset: the FEM bit is certainly clear
   wait_associated "$DEV" 25 "after root-port power cycle"
   if [[ -e /sys/bus/pci/devices/$DEV ]]; then
     show_state "$DEV"
-    log "FAILED: $DEV on the bus but never associated - firmware wedged. Reboot (full power-off if a warm reboot is not enough)."
+    log "FAILED: $DEV on the bus but never associated (FEM bit restored, firmware loaded twice) - firmware wedged. Reboot (a warm reboot has always been enough here: 2026-11-25 journal review)."
     exit 2
   fi
 fi

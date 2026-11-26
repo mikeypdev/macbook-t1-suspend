@@ -52,7 +52,9 @@ standby. Based on the proven recipe from github.com/rcarmo/fedora-silverblue-mac
    slider). A stale pre-kit NM conf had `wifi.powersave=2` (enable), so every
    resume rolled the dice on the documented PSM firmware hang. (b) Even with
    fresh firmware the chip sometimes comes up wedged: assoc rejects
-   (status 16) + EAPOL timeouts; only a reboot recovered it. Fix: NM conf
+   (status 16) + EAPOL timeouts; only a reboot recovered it (→ 12: not
+   wedged — the FEM bit was clear after a power-on reset; the reboot let
+   EFI set it again). Fix: NM conf
    pins `wifi.powersave=1` (disable) + a watchdog 45 s after every resume
    (`macbook-wifi-watchdog`) that enforces power_save off, rebinds brcmfmac
    if nothing associated, then escalates through `wifi-recover` (PCI
@@ -70,7 +72,8 @@ standby. Based on the proven recipe from github.com/rcarmo/fedora-silverblue-mac
     5-15+ s bring-up, so it escalated to the level-3 ARPT root-port D3cold
     cycle on a chip rescued 5 s earlier - and that double power cycle
     wedged the firmware (assoc rejects status 16 + EAPOL timeouts, same
-    signature as 9b; reboot was the only way out). (c) The post hook's
+    signature as 9b; reboot was the only way out — → 12: the D3cold cycle
+    had cleared the FEM bit, nothing was wedged). (c) The post hook's
     attempt to schedule a watchdog for THIS resume failed ("unit already
     loaded" - transient units linger until GC), so nothing self-healed.
     Fixes: pre hook cancels pending watchdog timer+service at every suspend
@@ -108,13 +111,99 @@ standby. Based on the proven recipe from github.com/rcarmo/fedora-silverblue-mac
     warning is gone, `iw reg get` shows US, and the first post-resume
     CONNECTED is 5 GHz. If DFS joins still fail after that, the next
     differential is Apple's newer firmware binary from macOS.
+    **Superseded by 12 (2026-11-23):** the CLM theory was wrong — cold
+    boot joins ch 144 with the very same `no clm_blob available` warning.
+    What a warm reload really lacked was a register bit, not firmware data.
+12. **5 GHz after resume — real cause: the S3 power cut clears the chip's
+    FEM control-pin mode (2026-11-23)** — supersedes the theory in 11 and
+    the "wedged" readings in 9b/10b. Apple EFI programs ChipCommon
+    `chipcontrol` bit 4 (`CCTRL4360_DISCRETE_FEMCTRL_MODE`, brcmfmac
+    `include/chipcommon.h`) at boot and nothing else does. Every power-on
+    reset of the BCM43602 — the S3 power cut, `wifi-recover` level 3's
+    root-port D3cold cycle — clears it; neither brcmfmac nor firmware
+    7.35.177.61 re-sets it. From the next firmware download on, 5 GHz
+    associations are rejected (`CTRL-EVENT-ASSOC-REJECT status_code=16`,
+    all-zero BSSID — the exact signature 9b/10b/11 called "wedged") and NM
+    settles on 2.4 GHz. A driver rebind preserves the bit (brcmfmac's
+    watchdog reset on probe/remove is not a power-on reset), which is why
+    rebinds "reproduced the signature" and only a reboot (EFI again) cured
+    it; cold boot works because EFI set it. Upstream fix: "wifi: brcmfmac:
+    pcie: restore FEM control pin mode on Apple BCM43602" (Sergey Armodin,
+    wireless-next 2026-11, v3 — sets the bit before the firmware download;
+    covers subsystem 0x0157). Interim until it ships: `hooks/macbook-wifi-fem`
+    — with the driver unbound, points the BAR0 window (config 0x80) at
+    ChipCommon (0x18000000), read-modify-writes `chipcontrol` (offset
+    0x28) `|= 0x10` via `resource0`, binds again, re-pushes the regdom.
+    Wired into the post hook (every resume, unconditional — sleep length
+    does not predict the power cut; power source does - 57/57 battery
+    resumes lost it before the helper), the watchdog's rebind and every
+    `wifi-recover` (re)bind. Logged as `fem: <addr> chipcontrol
+    0x01000000 -> 0x01000010 (set) [post-resume]`; the before-value is
+    the per-resume verdict (0x014000xx = EFI's value survived,
+    0x00000000/0x0100xxxx = power was cut). Guards: this model +
+    `14e4:43ba` + `106b:0157` only (0x0157 collides with a 14,3 after
+    reset; 0x0152 works with the bit clear), never while the driver is
+    bound (it re-programs the window on every buscore access), only bit 4,
+    MMIO sanity-checked (chipid low half 0xaa52 = BCM43602, AXI type, not
+    0xffffffff), `power/control` pinned `on` (a driverless card under TLP
+    `RUNTIME_PM_ON_BAT=auto` idles into D3hot). The macOS 12 kext survey
+    (`AirPortBrcmNIC`: fw 7.77.111 + embedded CLM, nothing for 43602
+    elsewhere) is kept as reference only — firmware content is not the
+    defect. Cost: +2-3 s per resume for the
+    extra bind cycle; drop the `rebind` calls once the kernel carries the
+    patch (the helper then logs "already set").
+    **Verified (2026-11-25, three resumes with the helper):** AC resume -
+    `fem: ... chipcontrol cc=0x01400090 (already set)` -> 5 GHz: EFI's value
+    survived S3 (bits 22, 20, 7, 4). Battery resume - `cc=0x00000000 ->
+    0x00000010 (set)` -> 5 GHz, zero reject-16s, twice: the first 5 GHz
+    battery resumes after 57 consecutive failures without the helper. On
+    battery the chip is power-on-reset across S3 (every EFI bit gone, not
+    just bit 4; bit 4 alone suffices for 5 GHz).
+    **Journal correlation (120 resumes in 33 boots, classified by first
+    association + reject-16 count):** power source is the strongest
+    correlate. Boots that started on battery (ACPI `ADP1 off-line`): 11
+    boots, 57 resumes, **0** on 5 GHz - the first resume of every boot
+    included; nothing else that varied within them mattered (lid state,
+    wake source, sleep length 4 s-40 h, kernel 7.2.14 vs 7.2.15, cold vs
+    warm boot). Boots that started on AC: 22 boots, 63 resumes, 17 on 5 GHz
+    in 11 boots. The journal cannot say more than that: the kernel logs
+    `ADP1` only at boot and udev-triggered `tlp auto` runs are silent, so
+    the power source of any individual past resume is unknown - "AC
+    sometimes fails" is NOT established. No boot ever went fail -> 5 GHz
+    (fits the bit model: cleared stays cleared until EFI runs again; also
+    fits the machine simply staying unplugged). A warm reboot is enough to
+    make 5 GHz possible again (fail -> 5 GHz successions across 12-14 s
+    reboot gaps: 11-02 20:32 -> 20:41, 11-03 18:50 -> 19:07).
+    **What power-cuts the chip on battery - open (2026-11-25):** two
+    candidates. (A) Platform S3 policy: the firmware powers the Wi-Fi slot
+    down on battery. (B) TLP: `RUNTIME_PM_ON_BAT=auto` (40-battery.conf)
+    puts the ARPT root port `0000:00:1d.3` under runtime PM on battery
+    (TLP 1.10's driver denylist has no `pcieport`); the pre hook's PCI
+    remove leaves that port empty and it runtime-suspends 100 ms later
+    (`runtime_suspended_time` +2.9 s across one battery cycle, 0 on AC),
+    and with `d3cold_allowed=1` on port and card that may be D3cold =
+    slot power off. A manual `power/control=on` pin did not settle it: in
+    that cycle TLP re-applied at resume (a silent power_supply-change run
+    ~1.5 s in, inferred from the port flipping back to `auto` and 208 ms
+    of suspended time), 200 ms before the rescan, and the chip was reset
+    again. Clean test = TLP's own denylist
+    (`RUNTIME_PM_DENYLIST="0000:00:1d.3 0000:02:00.0"` in 30-wifi.conf,
+    `tlp start`, one battery resume): `(already set)` = B -> fix in TLP,
+    the per-resume rebind becomes a safety net; `(set)` with the port's
+    `runtime_suspended_time` unchanged = A -> the helper stays
+    load-bearing. Either way the helper handles the reset; this only
+    decides whether it can be avoided. AP note: this AP's 5G network is on
+    ch 64 @ 5320 (11-22 and 11-25), no longer the ch 144 @ 5720 quoted in
+    11.
 
 ## Install
 
 Requires: Arch Linux, GRUB, DKMS, the `apple-ib-drv` T1 driver source (path
 overridable via `MBP_T1_DRVDIR=...`, default `/usr/src/apple-ib-drv-0.1`), and
 the `snd_hda_macbookpro` DKMS package (`/usr/src/snd_hda_macbookpro-0.1`) for
-the audio fix. Secure Boot must be off (or set up DKMS module signing).
+the audio fix. `macbook-wifi-fem` needs `python3` and `pciutils` (`setpci`),
+both in the base install. Secure Boot must be off (or set up DKMS module
+signing).
 
     sudo ./apply-suspend-fix.sh
 
@@ -131,15 +220,16 @@ the requested seconds; EARLY WAKE lines indicate a new wake source.
 | File | Installs to | Role |
 |---|---|---|
 | `apply-suspend-fix.sh` | — | installer: GRUB `mem_sleep_default=deep` (no pcie_port_pm), sleep.conf, hooks, udev rules, DKMS rebuild |
-| `hooks/macbook-sleep-hook` | /usr/local/sbin | pre: force deep, NVMe guard, wifi PCI remove (rebind alone wedges the chip), CS8409 codec idle (profile off + autosuspend 0), TBT removal, XHC1/ARPT/SPIT/LID0(if lid open) wake masks, SOCW(0). post: SOCW(1), TBT rescan, wifi rescan + bind + power_save off, wake restores, codec profile restore, touchbar mode re-send (idle_timeout -2 → saved) |
+| `hooks/macbook-sleep-hook` | /usr/local/sbin | pre: force deep, NVMe guard, wifi PCI remove (rebind alone wedges the chip), CS8409 codec idle (profile off + autosuspend 0), TBT removal, XHC1/ARPT/SPIT/LID0(if lid open) wake masks, SOCW(0). post: SOCW(1), TBT rescan, wifi rescan + `macbook-wifi-fem rebind` (FEM bit, issue 12) + power_save off, wake restores, codec profile restore, touchbar mode re-send (idle_timeout -2 → saved); pre and post log power source + ARPT-port runtime-PM state (`pre/post: power:` lines, 2026-11-25) |
 | `hooks/macbook-thunderbolt-remove-rescan` | /usr/local/sbin | TBT upstream-port removal before sleep + rescan/retries after (journal tag: thunderbolt-remove-rescan) |
-| `hooks/macbook-wifi-watchdog` | /usr/local/sbin | +45 s after every resume: enforce 802.11 power_save off (NM re-enables it on the re-probed device), rebind brcmfmac if nothing associated, then wifi-recover ladder; waits out the post-hook recovery before judging; 5 GHz check is LOG-ONLY ("5g-check:" lines: post-resume band, 5G BSS visibility when stranded) — active roaming removed after `wpa_cli roam` dropped the link on warm firmware (journal tag: macbook-sleep "watchdog:") |
+| `hooks/macbook-wifi-watchdog` | /usr/local/sbin | +45 s after every resume: enforce 802.11 power_save off (NM re-enables it on the re-probed device), rebind through macbook-wifi-fem (FEM bit, issue 12) if nothing associated, then wifi-recover ladder; waits out the post-hook recovery before judging; 5 GHz check is LOG-ONLY ("5g-check:" lines: post-resume band, 5G BSS visibility when stranded) — active roaming removed after `wpa_cli roam` dropped the link on warm firmware (journal tag: macbook-sleep "watchdog:") |
 | `systemd/90-mbp132-deep.conf` | /etc/systemd/sleep.conf.d | SuspendState=mem, MemorySleepMode=deep |
 | `systemd/50-mbp132-s3.conf` | systemd-suspend.service.d | ExecStartPre/ExecStopPost = the hook |
 | `systemd/61-mbp132-nvme-d3cold.rules` | /etc/udev/rules.d | NVMe d3cold_allowed=0 |
 | `systemd/99-mbp132-usbc-runtime.rules` + `systemd/macbook-usbc-runtime.service` | udev/systemd | keep Alpine Ridge USB3 root hubs runtime-awake (USB-C hotplug detection) |
 | `hooks/macbook-pcie-aspm-l1` + `systemd/macbook-pcie-aspm-l1.service` | /usr/local/sbin + systemd | enable PCIe ASPM L1 (LnkCtl bit 1) on validated links at boot, re-applied after every resume by the sleep hook: Apple firmware ships ASPM disabled and never grants Linux _OSC control (policy write = EPERM) even though both link ends advertise L1 (macOS enables it). Measured −2.2 W awake on battery (journal tag: macbook-aspm) |
-| `wifi-recover` | /usr/local/sbin | Wi-Fi recovery ladder: brcmfmac rebind → PCI remove/rescan → ARPT root-port D3cold cycle, with up to 25 s association wait per level (NM needs 5-15+ s on a freshly probed device; the wait re-pushes `iw reg set US` every poll — warm-reloaded firmware comes up with no country, see issue 11) and a rebind preferred over power cycling while the card is on the bus; if recovered onto 2.4 GHz with a 5G BSS ≥30 signal it retries `nmcli ... band a` once (fails gracefully on warm firmware); manual `sudo wifi-recover [-y]`, also driven automatically by the watchdog |
+| `wifi-recover` | /usr/local/sbin | Wi-Fi recovery ladder: brcmfmac rebind → PCI remove/rescan → ARPT root-port D3cold cycle, with up to 25 s association wait per level and every (re)bind through `macbook-wifi-fem` (issue 12) (NM needs 5-15+ s on a freshly probed device; the wait re-pushes `iw reg set US` every poll — warm-reloaded firmware comes up with no country, see issue 11) and a rebind preferred over power cycling while the card is on the bus; if recovered onto 2.4 GHz with a 5G BSS ≥30 signal it retries `nmcli ... band a` once (fails gracefully on warm firmware); manual `sudo wifi-recover [-y]`, also driven automatically by the watchdog |
+| `hooks/macbook-wifi-fem` | /usr/local/sbin | restores BCM43602 ChipCommon `chipcontrol` bit 4 (FEM control-pin mode, set only by EFI, cleared by every power-on reset) before a firmware download: `rebind` = wait for the netdev → unbind → setpci BAR0 window 0x18000000 → python3 MMIO `0x28 |= 0x10` via `resource0` → bind → `iw reg set`; also `fix` (card unbound) and `status`. Guards: this model + `14e4:43ba` + `106b:0157`, never while bound, only bit 4, MMIO sanity check, power pinned D0. Called from the post hook, the watchdog and every wifi-recover (re)bind (journal tag: macbook-sleep "fem:") |
 | `test/mbp132-auto-test.sh` | — | unattended S3 test: RTC self-wake, wake-source capture, GPE deltas, T1/TBT/wifi verdicts → `logs/latest` |
 | apple-ib-drv (external, `MBP_T1_DRVDIR`) | DKMS apple-ib-drv/0.1 | apple-ibridge + apple-touchbar + macbook_t1_socw |
 | `cs8409-resume-fix/` | /usr/src/snd_hda_macbookpro-0.1 (patch_cirrus/) | CS8409 audio resume fix: re-runs Apple boot setup after S3 (port of Fedora patch 0002; param `resume_reinit`) |
@@ -149,7 +239,7 @@ the requested seconds; EARLY WAKE lines indicate a new wake source.
 | `apple-ib-t1-idle-off.patch` | /usr/src/apple-ib-drv-0.1 (apple-touchbar.c) | T1 driver fix: idle timeout now blanks the strip via MODE_SET (display ops are a no-op on T1, so the stock idle logic never actually turned it off); input restores the fn mode |
 | `systemd/tlp-30-wifi.conf` | /etc/tlp.d/30-wifi.conf | TLP: disable 802.11 power save (BCM43602 PSM watchdog firmware hang); boot-time only — the NM conf below covers the resume re-probe |
 | `systemd/networkmanager-wifi-powersave.conf` | /etc/NetworkManager/conf.d/macbook-wifi-powersave.conf | NetworkManager: wifi.powersave=1 — NM re-applies its setting at every wifi device init (i.e. every resume re-probe), after TLP already ran; without this, power save comes back on at each resume |
-| `firmware/brcmfmac43602-pcie.txt` | /lib/firmware/brcm/ | Broadcom BCM43602 NVRAM (macaddr zeroed — the driver uses the real MAC anyway); `ccode=US` regrev=245 — no effect alone, kept to pair with the CLM blob (issue 11) |
+| `firmware/brcmfmac43602-pcie.txt` | /lib/firmware/brcm/ | Broadcom BCM43602 NVRAM (macaddr zeroed — the driver uses the real MAC anyway); `ccode=US` regrev=245 — no effect alone, kept to pair with the CLM blob (issue 11; CLM path shelved by 12) |
 
 ## Power / battery (2026-11-06 audit)
 
@@ -233,6 +323,13 @@ interactive: ~11.3 W quiet / ~13.9 W active; the crush session itself is
   to `hw:0,0`/`plughw:0,0` — no hardware volume control (VERY loud).
 - gsettings `caps:escape` (interim ESC workaround) can be reset now:
   `gsettings reset org.gnome.desktop.input-sources xkb-options`.
+- 5 GHz after resume depends on `macbook-wifi-fem` until the kernel
+  carries the upstream BCM43602 FEM patch (item 12). Check with
+  `journalctl -t macbook-sleep -b | grep 'fem:'` — one line per resume:
+  `(set)` = the bit was restored, `(already set)` = power survived.
+  Without the helper installed the ladder silently falls back to the old
+  behaviour (2.4 GHz). Never widen its PCI subsystem match, never run it
+  against a bound card, never touch bits other than 4.
 - PCIe ASPM L1 is applied by setpci (`macbook-pcie-aspm-l1`) because firmware
   never grants Linux _OSC ASPM control. If a firmware/kernel update ever
   starts granting it (`policy` write stops returning EPERM), prefer native

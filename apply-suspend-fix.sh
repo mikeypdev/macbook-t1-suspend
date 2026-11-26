@@ -30,11 +30,12 @@ echo "==> 3/8 S3 sleep hook + Thunderbolt remove/rescan + systemd-suspend drop-i
 install -m 755 "$SRC/hooks/macbook-sleep-hook" /usr/local/sbin/macbook-sleep-hook
 install -m 755 "$SRC/hooks/macbook-wifi-watchdog" /usr/local/sbin/macbook-wifi-watchdog
 install -m 755 "$SRC/wifi-recover.sh" /usr/local/sbin/wifi-recover
+install -m 755 "$SRC/hooks/macbook-wifi-fem" /usr/local/sbin/macbook-wifi-fem
 install -m 755 "$SRC/hooks/macbook-thunderbolt-remove-rescan" /usr/local/sbin/macbook-thunderbolt-remove-rescan
 install -m 644 -D "$SRC/systemd/50-mbp132-s3.conf" /etc/systemd/system/systemd-suspend.service.d/50-mbp132-s3.conf
 systemctl daemon-reload
 echo "    installed /usr/local/sbin/macbook-sleep-hook (pre/post via systemd-suspend.service)"
-echo "    installed macbook-wifi-watchdog (scheduled +45 s after every resume) + wifi-recover"
+echo "    installed macbook-wifi-watchdog (scheduled +45 s after every resume) + wifi-recover + macbook-wifi-fem"
 
 echo "==> 4/8 udev rules (NVMe d3cold, USB-C runtime) + USB-C runtime service"
 install -m 644 "$SRC/systemd/61-mbp132-nvme-d3cold.rules" /etc/udev/rules.d/61-mbp132-nvme-d3cold.rules

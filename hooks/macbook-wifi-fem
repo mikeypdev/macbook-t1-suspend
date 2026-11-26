@@ -1,0 +1,181 @@
+#!/bin/bash
+# macbook-wifi-fem — restore the BCM43602 FEM control-pin mode after any
+# power-on reset of the chip (MacBookPro13,2: 14e4:43ba, subsystem 106b:0157).
+#
+# Why (README issue 12, 2026-11-23): Apple EFI sets ChipCommon chipcontrol
+# bit 4 (CCTRL4360_DISCRETE_FEMCTRL_MODE, brcmfmac include/chipcommon.h) at
+# boot and nothing else ever does. Every power-on reset of the chip — the S3
+# power cut, a slot/root-port D3cold cycle (wifi-recover level 3) — clears it;
+# brcmfmac and firmware 7.35.177.61 never re-set it. From the next firmware
+# download on, 5 GHz associations are rejected (CTRL-EVENT-ASSOC-REJECT
+# status_code=16 with an all-zero BSSID) and the supplicant settles on 2.4 GHz.
+# A driver rebind alone cannot help: the watchdog reset brcmfmac does on probe
+# and remove preserves the bit — only the power-on reset clears it, and only
+# EFI (or this helper) sets it.
+#
+# Upstream fix: "wifi: brcmfmac: pcie: restore FEM control pin mode on Apple
+# BCM43602" (wireless-next, 2026-11) sets the bit in the driver before the
+# firmware download. Until that ships, this does the same from user space:
+# with the driver UNBOUND, point the BAR0 backplane window (PCI config dword
+# 0x80) at the ChipCommon core base (0x18000000) and read-modify-write
+# chipcontrol (core offset 0x28) through /sys/bus/pci/devices/<addr>/resource0,
+# setting only bit 4. Field-verified ordering on this firmware: bit set
+# before the driver loads -> 5 GHz joins again.
+#
+# Usage: macbook-wifi-fem [rebind|fix|status] [pciaddr] [label]   (default rebind)
+#   status   read-only report of chipid/chipcontrol; the card must be unbound
+#   fix      set bit 4 if clear; the card must be unbound
+#   rebind   wait for the card's netdev (never tear a probe in flight), unbind,
+#            fix, bind, wait for the interface, re-push the regdom (a freshly
+#            probed phy comes up country 00 — README issue 11). Always leaves
+#            the card bound, whatever the fix step returned.
+# Every action logs one line under journal tag macbook-sleep, prefix "fem:":
+#   fem: 0000:02:00.0 chipcontrol 0x01000000 -> 0x01000010 (set) [post-resume]
+#   fem: 0000:02:00.0 chipcontrol 0x01400090 (already set) [post-resume]
+# The before-value is the per-resume verdict: a power cut shows as
+# 0x00000000 (firmware never ran) or 0x010000xx (it did), versus the EFI
+# 0x014000xx pattern after a cold boot.
+#
+# Hard rules, all load-bearing:
+#  * NEVER touch config 0x80 while brcmfmac is bound: the driver re-programs
+#    the window on every buscore access (brcmf_pcie_buscore_prep_addr), so an
+#    interleaved write would make it read/write another core.
+#  * This machine model + 14e4:43ba + subsystem 106b:0157 only. 0x0157 is
+#    collision-prone (a MacBookPro14,3 reports 0x0157 after a reset) and a
+#    43602 with subsystem 0x0152 works with the bit clear — do not widen it.
+#  * Only bit 4 is ever written. Before any write the MMIO read must show
+#    chipid low half 0xaa52 (BCM43602) with AXI type, and chipcontrol !=
+#    0xffffffff.
+#  * A driverless card with power/control=auto (TLP RUNTIME_PM_ON_BAT=auto)
+#    idles into D3hot, where MMIO reads 0xffffffff: power/control is pinned
+#    "on" for the operation and restored afterwards.
+# Exit: 0 ok (set or already set) | 1 precondition/failed, nothing written |
+#       2 MMIO dead | 3 written, read-back lacks the bit.
+# Needs: pciutils (setpci), python3; iw for the regdom re-push.
+set -u
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+TAG=macbook-sleep
+DRV=/sys/bus/pci/drivers/brcmfmac
+WINDOW=18000000        # ChipCommon core base in the BAR0 backplane window
+CC_CHIPCTRL=0x28       # chipcontrol offset inside the ChipCommon core
+FEM_BIT=0x10           # bit 4: CCTRL4360_DISCRETE_FEMCTRL_MODE
+MODEL=MacBookPro13,2; VENDOR=14e4; DEVICE=43ba; SSVD=106b; SSDEV=0157
+
+action=${1:-rebind}; addr=${2:-}; label=${3:-}
+case $action in rebind|fix|status) ;; *)
+  echo "usage: $0 [rebind|fix|status] [pciaddr] [label]" >&2; exit 1 ;;
+esac
+[[ $EUID -eq 0 ]] || { echo "Run as root: sudo $0 $action${addr:+ $addr}" >&2; exit 1; }
+
+log() { logger -t "$TAG" -- "fem: $*"; [[ -t 1 ]] && echo "macbook-wifi-fem: $*"; return 0; }
+
+# --- locate the card (vendor:device, as wifi-recover does) -------------------
+if [[ -z $addr ]]; then
+  for d in /sys/bus/pci/devices/*; do
+    [[ -r $d/vendor && $(< $d/vendor) == 0x$VENDOR && $(< $d/device) == 0x$DEVICE ]] && { addr=${d##*/}; break; }
+  done
+fi
+[[ -n $addr ]] || { log "no 14e4:$DEVICE on the bus ($action${label:+ [$label]})"; exit 1; }
+D=/sys/bus/pci/devices/$addr
+[[ -d $D ]] || { log "$addr is not on the bus ($action${label:+ [$label]})"; exit 1; }
+tag="$addr${label:+ [$label]}"
+ctl_saved=
+
+bound()          { [[ -e $D/driver ]]; }
+not_bound()      { ! bound; }
+netdev_present() { [[ -n $(ls "$D/net" 2>/dev/null) ]]; }
+active()         { [[ $(< $D/power/runtime_status) == active ]]; }
+wait_until()     { local t=$1; shift; local i; for ((i = 0; i < t * 10; i++)); do "$@" && return 0; sleep 0.1; done; return 1; }
+
+# chipid/chipcontrol through the BAR0 window (which must already point at
+# ChipCommon). Prints "<verdict> chipid=0x.. cc=0x..[->0x..]" with verdict
+# already|clear|set|FAILED|DEAD; exit 0 ok, 2 MMIO dead/unreadable, 3 write
+# did not stick. Only "set" mode writes, and only the one bit.
+cc_reg() {  # $1 = read|set
+  python3 - "$D/resource0" "$1" "$CC_CHIPCTRL" "$FEM_BIT" <<'EOF'
+import mmap, struct, sys
+path, mode, off, bit = sys.argv[1], sys.argv[2], int(sys.argv[3], 0), int(sys.argv[4], 0)
+try:
+    f = open(path, "r+b")            # keep the file object alive: open().fileno() would be
+    m = mmap.mmap(f.fileno(), 0x1000)  # closed by GC before mmap() runs -> EBADF (2026-11-25)
+except OSError as e:
+    print(f"DEAD chipid=0x00000000 cc=0x00000000 ({e})"); sys.exit(2)
+rd = lambda o: struct.unpack_from("<I", m, o)[0]
+chipid, cc = rd(0x00), rd(off)
+# chipcommon chipid: type<<28 | corecount<<24 | package<<20 | rev<<16 | id (brcm80211
+# chipcommon.h CID_*). BCM43602's id is the binary value 43602 = 0xaa52 (BRCM_CC_
+# 43602_CHIP_ID), type 1 = AXI. Anything else is a dead/mis-windowed read.
+if (chipid & 0xffff) != 0xaa52 or (chipid >> 28) != 1 or cc == 0xffffffff:
+    print(f"DEAD chipid=0x{chipid:08x} cc=0x{cc:08x}"); sys.exit(2)
+if cc & bit:
+    print(f"already chipid=0x{chipid:08x} cc=0x{cc:08x}"); sys.exit(0)
+if mode == "read":
+    print(f"clear chipid=0x{chipid:08x} cc=0x{cc:08x}"); sys.exit(0)
+struct.pack_into("<I", m, off, cc | bit)
+back = rd(off)
+print(f"{'set' if back & bit else 'FAILED'} chipid=0x{chipid:08x} cc=0x{cc:08x}->0x{back:08x}")
+sys.exit(0 if back & bit else 3)
+EOF
+}
+
+# Read (mode=read) or set (mode=set) chipcontrol bit 4. Every precondition is
+# checked before the window is touched; nothing is written unless all pass.
+do_cc() {  # $1 = read|set -> 0 ok | 1 precondition (nothing written) | 2 MMIO dead | 3 write failed
+  local mode=$1 rc out verdict chipid cc ro=""
+  [[ $(cat /sys/class/dmi/id/product_name 2>/dev/null) == "$MODEL" ]] || { log "$tag: not a $MODEL - no write"; return 1; }
+  [[ $(< $D/subsystem_vendor) == 0x$SSVD && $(< $D/subsystem_device) == 0x$SSDEV ]] \
+    || { log "$tag: subsystem $(< $D/subsystem_vendor):$(< $D/subsystem_device) is not $SSVD:$SSDEV - no write"; return 1; }
+  bound && { log "$tag: brcmfmac is bound - refusing to touch the BAR0 window"; return 1; }
+  command -v setpci >/dev/null && command -v python3 >/dev/null || { log "$tag: setpci/python3 missing"; return 1; }
+  [[ -e $D/resource0 ]] || { log "$tag: no resource0 to map"; return 1; }
+  ctl_saved=$(< $D/power/control); echo on > "$D/power/control"
+  wait_until 1 active || { log "$tag: cannot bring the card to D0 (runtime_status=$(< $D/power/runtime_status))"; return 1; }
+  if ! setpci -s "$addr" "80.L=$WINDOW" >/dev/null 2>&1 || [[ $(setpci -s "$addr" 80.L) != "$WINDOW" ]]; then
+    log "$tag: BAR0 window write (config 0x80) failed - no write"; return 1
+  fi
+  out=$(cc_reg "$mode"); rc=$?
+  read -r verdict chipid cc <<<"$out"
+  [[ $mode == read ]] && ro=" (status only)"
+  case $verdict in
+    already) log "$tag chipcontrol $cc (already set)"; rc=0 ;;
+    clear)   log "$tag chipcontrol $cc (bit 4 clear$ro)"; rc=0 ;;
+    set)     log "$tag chipcontrol ${cc/->/ -> } (set)"; rc=0 ;;
+    FAILED)  log "$tag chipcontrol ${cc/->/ -> } WRITE FAILED (read-back lacks bit 4)"; rc=3 ;;
+    *)       log "$tag MMIO dead ($chipid $cc) - no write"; [[ $rc == 2 ]] || rc=1 ;;
+  esac
+  return $rc
+}
+
+unbind() {
+  bound || return 0
+  # brcmfmac registers its netdev once the firmware is up: wait for it so a
+  # probe / firmware download in flight is never torn down (max 4 s).
+  wait_until 4 netdev_present
+  echo "$addr" > "$DRV/unbind" 2>/dev/null || { log "$tag: unbind failed"; return 1; }
+  wait_until 3 not_bound
+}
+bind() {
+  bound && return 0
+  echo "$addr" > "$DRV/bind" 2>/dev/null || { log "$tag: bind FAILED"; return 1; }
+  wait_until 8 netdev_present || { log "$tag: bound, but no interface 8 s after bind"; return 1; }
+}
+restore_pm() { [[ -n $ctl_saved && $(< $D/power/control) != "$ctl_saved" ]] && echo "$ctl_saved" > "$D/power/control"; return 0; }
+regdom_push() {  # fresh phy = country 00; cfg80211's ieee80211_regdom is the source of truth
+  command -v iw >/dev/null || return 0
+  local c; c=$(< /sys/module/cfg80211/parameters/ieee80211_regdom 2>/dev/null); c=${c// /}
+  [[ -n $c && $c != 00 ]] || c=US
+  iw reg set "$c" >/dev/null 2>&1 && log "$tag regdom re-pushed: $c" || log "$tag regdom re-push failed (iw reg set $c)"
+}
+
+case $action in
+  status) do_cc read; rc=$?; restore_pm; exit $rc ;;
+  fix)    do_cc set;  rc=$?; restore_pm; exit $rc ;;
+  rebind)
+    unbind || log "$tag: unbind failed - the fix step skips a bound card"
+    do_cc set; rc=$?
+    bind
+    restore_pm
+    regdom_push
+    exit $rc ;;
+esac

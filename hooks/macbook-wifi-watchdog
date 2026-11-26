@@ -38,13 +38,18 @@
 # (wifi-recover's built-in switch - fails and settles back on 2.4) and
 # `wpa_cli roam` (DROPPED THE LINK HARD on 2026-11-19 20:01, needed a
 # rebind to recover - a remote-agent session dies with it). The watchdog
-# therefore only LOGS the band state (5g-check lines); the real fix is
-# the firmware country data: CLM/txcap blobs extracted from macOS 12
-# (linux-firmware ships none for the 43602), optionally paired with the
-# NVRAM ccode=US. Re-test with a single rebind when those land.
+# therefore only LOGS the band state (5g-check lines).
+# 2026-11-23: the real cause of the stranded-on-2.4 pattern was found and
+# it is NOT firmware country data: the S3 power cut clears ChipCommon
+# chipcontrol bit 4 (FEM control-pin mode, set only by EFI at boot), so the
+# firmware rejects every 5 GHz join (status 16) until the bit is put back
+# BEFORE a firmware download. macbook-wifi-fem does that (README issue 12);
+# the post hook and this watchdog run every rebind through it. The regdom
+# re-push stays: a fresh phy still comes up country 00 (issue 11).
 set -u
 TAG=macbook-sleep
 STATE=/run/macbook-sleep
+FEM=/usr/local/sbin/macbook-wifi-fem
 RECOVER=/usr/local/sbin/wifi-recover
 
 ifaces() { iw dev 2>/dev/null | awk '$1=="Interface"{print $2}'; }
@@ -102,7 +107,7 @@ prefer_5g() {
     sleep 2
   done
   if [[ -n $bss ]]; then
-    log "5g-check: stranded on ${f} MHz; '$ssid' has 5G at $bss - roam disabled (drops link on warm fw); fix needs CLM/regdom"
+    log "5g-check: stranded on ${f} MHz; '$ssid' has 5G at $bss - roam disabled (drops link on warm fw); fix needs macbook-wifi-fem/regdom"
   else
     log "5g-check: stranded on ${f} MHz; no 5G BSS scannable in 3 scans"
   fi
@@ -164,9 +169,14 @@ for i in $(ifaces); do
   [[ -n $dev ]] && break
 done
 if [[ -n $dev && -e /sys/bus/pci/drivers/brcmfmac/$dev ]]; then
-  echo "$dev" > /sys/bus/pci/drivers/brcmfmac/unbind 2>/dev/null
-  sleep 1
-  echo "$dev" > /sys/bus/pci/drivers/brcmfmac/bind 2>/dev/null
+  # through the FEM helper: unbind -> chipcontrol bit 4 -> bind -> regdom
+  if [[ -x $FEM ]]; then
+    "$FEM" rebind "$dev" watchdog </dev/null
+  else
+    echo "$dev" > /sys/bus/pci/drivers/brcmfmac/unbind 2>/dev/null
+    sleep 1
+    echo "$dev" > /sys/bus/pci/drivers/brcmfmac/bind 2>/dev/null
+  fi
   for n in $(seq 1 30); do
     sleep 1
     force_ps_off   # NM re-applies wifi.powersave when the re-probed device initializes
