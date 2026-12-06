@@ -2,6 +2,9 @@
 # Keep Thunderbolt and USB-C working across S3 on the 2016-2017 MacBook Pros
 # (MacBookPro13,x and 14,x, Intel Alpine Ridge).
 #
+# From rcarmo/fedora-silverblue-macbook (rebuild-kit/files/usr/local/sbin/
+# there, 2026-11-02 revision), taken verbatim; MIT, see LICENSE.
+#
 # The platform firmware removes power from the Thunderbolt controllers in S3
 # whatever the kernel asks. After that dirty loss the switch bridges come back
 # with collapsed windows, the kernel cannot re-assign them at runtime ("bridge
