@@ -109,11 +109,11 @@ machine below 5 W. The audit, per-device costs and the remaining floor are in
 
 ## Credits
 
-A two-way collaboration with
+This kit was ported from
 [rcarmo/fedora-silverblue-macbook](https://github.com/rcarmo/fedora-silverblue-macbook)
-(Fedora Silverblue, same machine). This kit started from that repo's S3 recipe
-and driver packaging, and patches from here have gone back into it: its Touch
-Bar package 0.1.20261110 ports this repo's `apple-ib-t1-idle-off.patch`.
+(Fedora Silverblue, same machine); its entry below lists what was taken from
+it. The only patch from this repo it carries is `apple-ib-t1-idle-off.patch`,
+in its Touch Bar package 0.1.20261110.
 
 - [AJ-dev-i60/t1-touchbar](https://github.com/AJ-dev-i60/t1-touchbar) at 20d65c7
   (GPL-2.0; `apple-ib-drv`, originally by Ronald Tschalär and maintained at
